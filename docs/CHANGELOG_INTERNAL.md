@@ -4,6 +4,43 @@
 
 ---
 
+## [0.2.1] (`1000201`) — 2026-12-25（手机端 6 大核心缺陷清零 + `svboxL` GPU/输入/剪贴板/窗口体验全量反哺）
+
+### 1. 手机端 6 大核心缺陷根因清零（结合 HarmonyOS 官方文档与设备能力表核验）
+- **手机端共享存储与系统文件管理直达**（`UserDirHelper.ets`、`SharedStorageDialog.ets`、`GlobalSettingsDialog.ets`、`DeviceSettingsDialog.ets`、`EmulatorWindowPage.ets`）：
+  - 核验 SDK `device-define`：`FolderObtain`（`READ_WRITE_DOWNLOAD/DOCUMENTS/DESKTOP_DIRECTORY`）仅支持 PC/2in1 与平板，手机端调用返回 801。
+  - 实现 `DocumentPickerMode.DOWNLOAD` 免目录受限权限持久授权（`Download/<bundleName>/share`，带原沙箱文件自动迁移）、应用内 `SharedStorageSheet` 管理器（接入设备菜单/设置/手机悬浮球）以及 `filemanager://openDirectory` 一键跳转系统文件管理。
+  - `saveMediaToHostGallery()` 增加 `PhotoAccessHelper.showAssetsCreationDialog()` 免权限兜底。
+- **Android 14 `MediaProvider` + `ExternalStorageProvider` + `DocumentsUI` 全链路修复**：
+  - **`svbox` 底层通用修复（0 平台硬编码，57 项 VFS/挂载/owner 回归全通）**：
+    - `svbox/src/payload/logic/vfs_walk.c:450`：`vfs_preferred_guest_path()` 同长度宿主前缀由取最早挂载改为取最新叠加挂载（`<=` → `<`），对齐标准 Linux mount-stack 语义。
+    - `svbox/src/payload/logic/vfs_ops.c:548`：`owners_apply_mode()` 在 `fchmod`/`fchmodat` 成功后重读实际 inode 权限，若被宿主文件系统（如 HMFS `02771`/`0660`）静默裁剪则自动落盘 `owner.db`。
+  - **容器挂载树完整对齐**（`android_runtime.cpp`）：向 `/mnt/{installer,androidwritable,pass_through,user}/0/emulated/0` 全部补齐 `/0`、`HarmonyShare` 与 `extra_mounts` 子挂载并将静态 `/storage/emulated/0` 置末，解决 `MediaProvider`（`MOUNT_EXTERNAL_PASS_THROUGH`）规范化出 `/mnt/user/0/emulated/0` 被错判为 `internal` 卷的问题；实机 `external_primary` 163 ms 扫描写入 52 条记录。
+  - **`SYSTEM_DOCUMENT_MANAGER` 角色冲突修复**（`ime_bridge/build.py`、`wm_agent/SvboxWmAgent.java`、`android_runtime.cpp`）：移除 `SafBridgeActivity` 的 `ACTION_OPEN_DOCUMENT`（保留 `GET_CONTENT`/`CREATE_DOCUMENT`/`PICK_IMAGES`），消除 `DocumentManagerRoleBehavior` 冲突，`com.android.documentsui` 稳定持有 `android.app.role.SYSTEM_DOCUMENT_MANAGER`。
+  - **`svbox_netd.c` 慢启动加固**：`add_service_retry()`（60×100 ms）消除 `vold`/`netd` 注册竞态，补齐标准媒体目录并递归 `chmod 0777`。
+- **内置轻量化浏览器 `SvboxBrowser.apk`**（`browser/`、`scripts/stage_bundle_assets.py`、`android_runtime.cpp`）：
+  - 替换无 `DownloadListener` 的 AOSP `Browser2`，支持 `DownloadManager` + `HttpURLConnection` 兜底 + `data:`/`blob:` JS 桥接 + RFC 5987 文件名解码 + `MediaScannerConnection` + 文件上传；实机冷启拉取 HTTP 附件成功落盘 `/storage/emulated/0/Download/`。
+- **固件下载防重复提示与手机无 `symlink(2)` 适配**（`module.json5`、`BackgroundKeepAlive.ets`、`ImageManager.ets`、`FirmwareManagerDialog.ets`、`napi_init.cpp`、`android_runtime.cpp`）：
+  - `EntryAbility` 声明 `dataTransfer` 后台模式保护下载；严格校验字节大小、`1f 8b` gzip 魔数与 `gzerror()`，禁止残包静默写 `.ready`；统一 `entryExists()`（`lstat`）检测 `linker64`，并在宿主拒绝 `symlink(2)` 时自动从 `com.android.runtime` APEX 物化 `linker64`/`linker`；下载完成自动对齐设备 `baseImageId`。
+- **导入文件防遮盖与即时入库**（`Index.ets`、`EmulatorWindowPage.ets`、`ShareAndSafBridge.ets`、`android_runtime.cpp`）：
+  - 全部导入入口统一写入 `resolveBestShareDir()`，导入后调用 `chmodWorldRw()` 与 Android 14 `content call --uri content://media --method scan_file`；启动时自动通过 `MergeDirMove()` 迁移历史被遮盖文件。
+
+### 2. `svboxL` 体验与 GPU / Vulkan 1.2 优化全量反哺
+- **GPU `svbox_shm` 双架构合包 + Maleoon 916 SPIR-V 净化 + Vulkan 1.2 对齐**（`gpu/android_guest/svbox_spv_ssa.hpp`、`gpu/android_guest/CMakeLists.txt`、`goldfish_vulkan.cpp`、`goldfish_vk_counting_guest.cpp`、`goldfish_vk_reserved_marshaling_guest.cpp`、`hap/entry/libs/arm64-v8a/libgfxstream_host.so`）：
+  - 完整重编 ARM64 + ARM32 Guest GPU 库并同步含 `svbox_shm_copy_from/to` 的宿主 `libgfxstream_host.so`；
+  - 在 Android Vulkan HAL 接入 `SanitizeSpvForMaleoon()`（`O(N)` 零分配快路径）、修复 `VkFramebufferCreateInfo` imageless 线格式（与 `svboxL` `--wrap` 零冲突）、包装 `vkCreateRenderPass2/KHR` 64-bit 句柄、将 6 项 Vulkan 1.2 KHR/EXT 别名路由至 Host 核心 opcode。
+- **键鼠与触控板体验反哺**（`ohos_bridge/include/ohos_bridge/input_bridge.h`、`ohos_bridge/src/input_bridge.cpp`）：
+  - `InjectLinuxKey()` 释放 `Ctrl`/`Alt`/`Meta` 前原子释放组合键（消除鸿蒙吞 `KEY_UP` 导致的无限连发）；过滤鼠标滚轮 `END`/`CANCEL` 重复包；新增 120Hz `TrackpadCoastLoop` 鸿蒙原生指数阻尼惯性滚动。
+- **事件驱动剪贴板与窗口渲染纪律**（`InputBridgeHelper.ets`、`EntryAbility.ets`、`EmulatorWindowAbility.ets`、`AppWindowAbility.ets`、`EmulatorWindowPage.ets`、`AppWindowPage.ets`、`Index.ets`、`MultiOpenWallView.ets`、`android_runtime.{h,cpp}`）：
+  - 接入 `pasteboard.on('update')` + `getChangeCount()` 零权限预检；全部画布加 `.renderFit(RenderFit.RESIZE_FILL)`；窗口退后台/进 Dock `>= 1.5s` 唤醒时启用 120ms `APP_NAP` 解冻缓冲窗。
+
+### 3. `0.2.1` 发布包产物与实机验证
+- 通过 `scripts/build-unified-release-app.py` 产出并验签 `release-out/v0.2.1/` 全部 5 份包体（0 HSP，~21 MB，`svbox` diff 纯净度检查 PASS）：
+  - PC/平板 AppGallery 正式签名 `.app` / `.hap`、GitCode PC/平板未签名 `.hap`、GitCode 手机未签名 `.hap`、手机调试签名 `.hap`。
+- 本机 HarmonyOS PC（`HAD-W32`）实测：`HWC missed frame count: 0`，`MediaProvider`、`ExternalStorageProvider`、`SYSTEM_DOCUMENT_MANAGER`、`HarmonyShare`（`0777`）、`SvboxBrowser` 实机下载、`Gallery2` 与 `DocumentsUI` 全量通过，0 `FATAL EXCEPTION`、0 `SIGSEGV`、0 `VK_ERROR`。
+
+---
+
 ## [0.2.0-rc2] — 2026-12-14（MT-SB Wave 5/6、Stage 3 Region-JIT 基础设施、分发策略调整与原生 Vulkan 顿挫定位）
 
 ### 1. 手机模式收尾：MT-SB Wave 5/6 + Stage 3 Region-JIT（`L3v2`）
