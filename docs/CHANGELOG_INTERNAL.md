@@ -4,6 +4,46 @@
 
 ---
 
+## [0.2.2] (`1000202`) — 2026-12-26（修复 `0.2.1` 开机死锁 + 硬件摄像头/麦克风直通 + 低时延音频与播放器音画同步）
+
+### 1. 紧急修复 `0.2.1` 开机无法进入系统（Phase 550 vs Phase 1000 循环死锁）与挂载上限
+- **根因定位**（基于用户导出的 `svbox-diag-inst_0-1798267226575.txt`）：
+  - `SvboxWmAgent.isSystemFullyBooted()` 原先存在错误兜底（`queryIntentActivities >= 2 && !atm.getAllRootTaskInfos().isEmpty()`），在 `StartWindowManager` 阶段、`ActivityManagerService.systemReady()` 设置 `mProcessesReady = true` **之前**即提前返回 `true`。
+  - 导致 `Index.ets` 下发 `SET_SAF_BRIDGE 1` 与 `android_runtime.cpp` 触发 `runPostBootSettings()` 在 `mProcessesReady == false` 时抢跑 `cmd role add-role-holder` / `pm enable|disable`，将 `com.android.permissioncontroller`（UID `10080`）与 `android.ext.services`（UID `10072`）放入 `mProcessesOnHold`（`pid == 0`）。
+  - 系统推进至 `Phase 550`（`PermissionPolicyService.grantOrUpgradeDefaultRuntimePermissionsIfNeeded`）绑定权限服务时，`ActiveServices.bringUpServiceInnerLocked` 命中在队列中的 `ProcessRecord` 而跳过 `startProcessLocked()`，而 `mProcessesOnHold` 仅在 `Phase 1000` `finishBooting()` 才清空，形成永久循环死锁并在 65s 被 Watchdog `SIGKILL`。
+- **三处修复与验证**：
+  - `wm_agent/SvboxWmAgent.java`：`isSystemFullyBooted()` 严格要求 `"1".equals(SystemProperties.get("sys.boot_completed", "0"))`（移除提前兜底）；`initServices()` 等待上限由 `200×250ms`（50s）提升至 `800×250ms`（200s）；`cmdSetSafBridge()` 工作线程额外等待最多 60s 直至 `isSystemFullyBooted()` 为真。
+  - `hap/entry/src/main/cpp/android_runtime.cpp`：`runPostBootSettings()` 在执行任何 `settings`/`pm`/`ime`/`cmd role` 命令前循环等待 `getprop sys.boot_completed == 1`（上限 90s）。
+  - `svbox/src/payload/include/config.h`：`CONFIG_MAX_BINDS` 由 `64` 扩容至 `128`（`0.2.1` 默认挂载达 `62/64`，追加 1 项自定义挂载即可溢出）；通用 `svbox` 回归：75-bind 冒烟测试 + `check_payload_abi.py` 29/29 + `test_paths.py` 28/28 全通过。
+  - 本机实测验证：`logcat` 中 `OnBootPhase_1000` 于 `L10759` 完成，全部 post-boot `cmd`/`pm`/`content call` 严格落于其后（`L11769–L12925`），`sys.boot_completed=1`、`SYSTEM_DOCUMENT_MANAGER=com.android.documentsui`、`SvboxWmAgent online`。
+
+### 2. 低时延音频播放、硬件麦克风直通、硬件摄像头直通与播放器优化
+- **低时延音频播放 & 播放器音画同步**：
+  - 宿主侧 `ohos_bridge/{include,src}/audio_bridge.{h,cpp}`：启用 `OH_AudioRenderer` `AUDIOSTREAM_LATENCY_MODE_FAST`（自动回落 `NORMAL`），动态环形缓冲（FAST 模式下高水位 ~42ms / 目标 ~18ms / 5ms 回调），唤醒 `OH_AudioRenderer_Flush` 清陈旧缓冲，`SO_RCVBUF=16384`，空闲暂停延迟 2.5s；`ServerLoop` 升级为多线程全双工架构（`SVAU` 播放流与 `SVMC` 录音流互不阻塞）。
+  - 客体侧 `audio_hal/audio_primary_svbox.c`（同步重编 64 位 & 32 位 HAL，打包 `libsvbox_audio_primary.so`）：输出 HAL 缓冲降至 `10 ms`（480 帧 @ 48kHz）、上报延迟 22ms，实现并二进制校验偏移的 `out_get_presentation_position()`（`slot[24]`）与 `in_get_capture_position()`（`slot[17]`）。
+  - 硬件视频解码队列回压 `ohos_bridge/src/avcodec_bridge.cpp`：输出队列增加满载回压等待（`cvSpace`），避免暂停/Seek 时覆盖未读共享内存槽位。
+- **硬件麦克风直通（`OH_AudioCapturer` → Android `AudioIn`）**：
+  - `audio_bridge.cpp` 动态加载 `OH_AudioCapturer`（兼容 API 20+ 与 API 10+ 回调），优先 `FAST` 低时延采集并自动回落 48kHz + 实时线性重采样/声道混音，断连即释放麦克风，未授权平滑回落静音节拍。
+  - `audio_primary_svbox.c` 实现实时 `in_read()`/`in_standby()`/动态缓冲/静音控制；`android_runtime.cpp` 注入 `/vendor/etc/primary_audio_policy_configuration.xml`（48kHz 优先输出 + 8k–48k 单/双声道录音）并声明 `android.hardware.microphone`。
+- **硬件摄像头直通（`OH_Camera` → Android 14 AIDL V2 `ICameraProvider`）**：
+  - 宿主侧 `ohos_bridge/{include/ohos_bridge/camera_{bridge,proto}.h,src/camera_bridge.cpp}`：经 `/ipc/camera.sock` + `SCM_RIGHTS` 共享 memfd（3 路 NV21 轮转槽 + 1 路 JPEG 拍照槽），动态加载 `OH_Camera` + `OH_ImageReceiverNative`，通过 `OH_NativeBuffer_MapPlanes` 去 stride 打包 NV21，内置基线 NV21→JPEG 编码器，关闭即释放，无权限/无硬件回落动态彩条。
+  - 客体侧新增独立预签名 Android 14 AIDL V2 相机 HAL `camera_hal/svbox_camera_service.cpp`（打包为 `libsvbox_camera_service.so`），完整实现 `ICameraProvider/internal/0`、`ICameraDevice`、`ICameraDeviceSession`、gralloc 缓存、异步采集线程、单调时间戳与 EXIF/3A 元数据；注入 `/vendor/etc/vintf/manifest/svbox-camera.xml` 与干净的 `/vendor/etc/svbox_media_profiles.xml`（修复上游 `quality="720p "` 尾随空格导致 Camera1 预览列表为空与 Zygote 崩溃）。
+- **权限与设置页 UI**：
+  - `hap/entry/src/main/module.json5` 及三语资源声明普通用户授权权限 `ohos.permission.CAMERA`、`ohos.permission.MICROPHONE`（全设备无需 ACL）；`UserDirHelper.ets` / `EntryAbility.ets` / `DeviceSettingsDialog.ets` 增加顺序授权、系统设置页二次引导及「声音与外设」页实时授权状态与一键授权入口。
+- **本机 HarmonyOS PC（`HAD-W32`）外设真机实测**：
+  - 低时延音频：`48000 Hz 2 ch fast=1 cbFrames=240 ringCap=8064B target=3456B`，`AudioOut_D HAL frame count=480`，`correctedJitterMs(ave=0.0007ms, std=0.28ms)`，`AAudioStream_getTimestamp rc=0`。
+  - 麦克风全双工：`48000Hz 1ch fast=1`，AAudio 同步播放+录音 690ms 稳定收发 `28800` 帧（`peakIn=32767, avgAbs=4237`，`in_get_capture_position rc=0`，关闭即释放）。
+  - 摄像头预览与拍照：`OH_Camera first hardware frame received: 1280x960`，Camera1（`mMap.size=55`）与 Camera2 预览稳定输出 110 帧且零时间戳警告，实拍 JPEG+EXIF（`166,537 B`）校验通过，退出即释放。
+
+### 3. `0.2.2` 发布包产物与审计
+- 清理历史未使用的 0-WCM 遗留库（`libsvbox_loader.so` / `libsvbox_payload.so`），打包新增预签名 `libsvbox_audio_primary.so` 与 `libsvbox_camera_service.so`，安装包精简至约 **19.3 MB**（0 HSP）。
+- `scripts/build-unified-release-app.py` 审计与验签全部 PASS（`svbox` 纯净度 0 违规，`entry-default` / `entry-phone` / `.app` 全通）：
+  - `svbox-Android-phone-native-0.2.2-1000202-unsigned.hap`（`19,256,417 B`，SHA-256: `ecb1362cd349f35ebb455172efad513c246ff6304dc075713341756268535ad4`）
+  - `svbox-Android-pc-tablet-0.2.2-1000202-unsigned.hap`（`19,258,050 B`，SHA-256: `77623151cca01a522ef74d71c01c55143858f652b2da589078ac433718ffa22e`）
+  - `svbox-Android-pc-tablet-0.2.2-1000202-release-signed.app`（`19,274,932 B`，SHA-256: `d8716f51e442671586108304d4eb1c7a48a1ce100f4e927575bd3f81fe4a9a1a`）
+
+---
+
 ## [0.2.1] (`1000201`) — 2026-12-25（手机端 6 大核心缺陷清零 + `svboxL` GPU/输入/剪贴板/窗口体验全量反哺）
 
 ### 1. 手机端 6 大核心缺陷根因清零（结合 HarmonyOS 官方文档与设备能力表核验）
