@@ -4,6 +4,29 @@
 
 ---
 
+## [0.2.4] (`1000204`) — 2026-12-27（彻底修复 `0.2.1–0.2.3` 返回设备界面/退后台 `>= 1.5s` 后重进画面永久冻死）
+
+### 1. 根因实锤定位（基于用户日志 `svbox-diag-inst_0-1798297991473.txt`）
+- **日志证据**：用户使用 `mpv` / `DocumentsUI` 文件管理页面后切回 `设备界面` 超过 20s，再重进模拟器画面（`L2053–L2060` 触发 `PulseGuestRefreshRate`），随后两次下拉通知栏（`L2070` / `L2122`），Android 侧 `InputDispatcher` 正常接收触控、`hwcomposer_ranchu` 正常提交 `#3900` 帧（`L2107`）、`SystemUI` 正常绘制 38 帧（`L2155–L2156`），但设备屏幕上画面完全冻住。
+- **100% 必现根因**：
+  1. `0.2.1` 引入的 `AndroidRuntime::SetDisplayVisible()` 120ms 解冻延迟存在序列号自取消缺陷：在 `hiddenDurMs >= 1500ms` 后重进 `EmulatorWindowAbility`（或 `AppWindowAbility`），`onNewWant()` / `onForeground()` 连续执行 `daemonSetDisplayVisible(id, slot, true)` + `daemonNotifyWindowActive(id, slot, true)`（其内部再次调用 `SetDisplayVisible(slot, true)`）。第 1 次调用置位 `visibleDisplayMask_`、递增 `displayThawSeq_[slot] = N` 并派发 120ms 解冻线程后返回（此时 `gfxstream` 的 `m_displayVisible` 仍为 `false`）；第 2 次调用（1µs 后）无条件再次将 `displayThawSeq_[slot]` 递增至 `N+1` 后在 `if (!stateChanged && show) return;` 提前返回；120ms 后解冻线程醒来发现 `displayThawSeq_[slot] != N` 自我取消，导致 `visibleDisplayMask_=1` 而 `FrameBuffer::m_displayVisible=false` 永久脱节，所有帧被 `FrameBuffer::postImpl()` 静默丢弃。
+  2. **次生竞态一并根治**：旧窗口 `OnSurfaceDestroyed` → `ClearWindow()` 直接置 `st.visible=false` 未清除 `AndroidRuntime` 实际生效掩码；`svbox_gfx_set_window()` 在 `showOpenGLSubwindow()` 之后才同步 `fb->setDisplayVisible()` 且可能漏掉并发 `svbox_gfx_set_visible(1)` 的 `try_to_lock` 重绘；`DisplayVk::postImpl()` 遇连续 `vkAcquireNextImageKHR` `VK_TIMEOUT` 时未触发 Swapchain 重建。
+
+### 2. 修复清单与验证
+- `hap/entry/src/main/cpp/android_runtime.{h,cpp}`：新增 `displayVisMu_` + `appliedVisibleMask_` + `displayThawPending_[16]` 状态机；当解冻线程在途时，重复的 `SetDisplayVisible(slot, true)` 不再递增 `displayThawSeq_`；`OnSurfaceDestroyed` / `OnSurfaceChanged` / `SetPaused` / `Start` / `Stop` 全路径同步 `appliedVisibleMask_`，新附着 Surface 支持 `forceImmediate=true` 即时点亮。
+- `hap/entry/src/main/cpp/daemon_manager.cpp`：`kCmdAttachSurface` 与 `SurfaceOp::Attach` 调用 `SetDisplayVisible(slot, true, /*forceImmediate=*/true)`。
+- `gpu/ohos_host/svbox_gfxstream_capi.cpp`：`svbox_gfx_init` 重置 `st.visible=true`；`svbox_gfx_set_window` 在 `showOpenGLSubwindow` 前后双向同步 `fb->setDisplayVisible()` 并在并发 `false→true` 跃迁时补调 `repaintOpenGLDisplay()`。
+- `gpu/third_party/gfxstream/host/vulkan/DisplayVk.{h,cpp}` & `gpu/ohos_host/apply_host_patches.py`：记录 `m_consecutiveAcquireTimeouts`，连续 3 次 `VK_TIMEOUT`/`VK_NOT_READY` 自动返回失败以触发重建 `VkSwapchainKHR`。
+- **验证**：C++ 状态机并发回归 5/5 PASS（含隐藏 20s + 5 次连发 `show`、`onForeground` 抢跑旧 `ClearWindow` + 新 `Attach`、10 轮连续 `>=2.5s` 往返）；`libgfxstream_host.so` + 双轨全套发布包构建审计与本机 `HAD-W32` 安装冒烟全通（0 `faultlogger`）。
+
+### 3. `0.2.4` 发布包产物与审计
+- `scripts/build-unified-release-app.py` 审计与验签全部 PASS（0 HSP，`svbox` 纯净度 0 违规）：
+  - `svbox-Android-phone-native-0.2.4-1000204-unsigned.hap`（`19,262,061 B`，SHA-256: `5a045d57b7b33b8d31c7624c62678524e58153e191be8e0d695db38bb48d9e03`）
+  - `svbox-Android-pc-tablet-0.2.4-1000204-unsigned.hap`（`19,263,842 B`，SHA-256: `386855333be8eda0e6137eb4fedde8dd899a9507d7d66d5a7c1a2daab40a714b`）
+  - `svbox-Android-pc-tablet-0.2.4-1000204-release-signed.app`（`19,280,725 B`，SHA-256: `618619928f7caa5050cbfe77879226074e136a2d384671145f6871a6cea42477`）
+
+---
+
 ## [0.2.3] (`1000203`) — 2026-12-26（根治手机端 `0.2.2` 极易卡死：容器核心锁/信号/`fork` 与 `lazy_exec` 全链路修复 + 音频/相机/剪贴板防阻塞加固）
 
 ### 1. 根治 `0.2.2` 手机端高频卡死根因（`svbox` 底层通用修复 + Android 容器配置）
