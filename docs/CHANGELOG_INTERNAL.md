@@ -4,6 +4,38 @@
 
 ---
 
+## [0.2.3] (`1000203`) — 2026-12-26（根治手机端 `0.2.2` 极易卡死：容器核心锁/信号/`fork` 与 `lazy_exec` 全链路修复 + 音频/相机/剪贴板防阻塞加固）
+
+### 1. 根治 `0.2.2` 手机端高频卡死根因（`svbox` 底层通用修复 + Android 容器配置）
+- **根因审计结论**（为何 `0.2.2` 手机端极易卡死，而 PC 相对偶发）：
+  1. **核心死锁 #1（`lazy_exec` 缺 `SIGSEGV` 异步信号屏蔽 + 手机端匿名 `mprotect(RW)` 零读窗口）**：`phone-native` 以 `ro_exec_policy=0` 运行，触发 `0.2.1/0.2.2` 默认开启的 `SVBOX_LAZY_EXEC=1`。`integrity.c` 仅在 `hybrid_exec_active()` 时为 `SIGSEGV` 屏蔽异步信号，漏掉 `lazy_exec_active()`，导致 ART GC 暂停信号 `SIGUSR1` 打断正持有 `LAZY_CHUNK_LOADING` 的 `SIGSEGV` 处理线程并引发 AB-BA 死锁；同时鸿蒙手机签名策略拒绝未签名文件映射 RX（`shared_rx_fd=-1`），退化至匿名 `mprotect(RW)` 先置写再拷贝，造成多线程并发执行读到未填零指令而卡死/崩毁。
+  2. **核心死锁 #2（7 处进程内裸自旋锁缺信号屏蔽 + 12+ 处负载锁未在 `fork()` 后重置）**：`0.2.1/0.2.2` 新增的 `vfs_cache.c`（`g_upper_lock`）与 `vdev_core.c`、`hook_runtime.c`、`union_view.c`、`net_stack.c`、`sysv_ipc.c`、`async_io.c` 中的进程内自旋锁未屏蔽异步信号；`fork()` 后子进程继承其他线程正持有的锁或奇数序列锁即永久挂死；`broker_clone_finish()` 对子进程调用 `unlock()` 还会错误恢复父线程的 `saved_mask`。
+  3. **次生阻塞风险（手机端音频/多摄/剪贴板）**：`audio_bridge.cpp` 在 `ServerLoop()` 接受线程同步调用 `PauseRenderer()` 且未注册焦点中断/错误回调，对 `RUNNING` 状态误调 `OH_AudioRenderer_Flush()`；`camera_bridge.cpp` 在 `BootWorker` 同步枚举多摄设备；`InputBridgeHelper.ets` 在无 `READ_PASTEBOARD` 权限的手机前台直接调用 `sysPb.getData()`。
+- **`svbox` 底层通用修复（0 平台硬编码，Purity 检查 PASS）**：
+  - `sigsafe_lock.h` 新增 `svbox_sigsafe_lock_reset()`；上述 7 处自旋锁全部替换为异步信号安全 futex 互斥锁（`struct svbox_sigsafe_lock`），并补齐 `vfs_cache` / `vdev_core` / `hook_runtime` / `union_view` / `net_stack` / `sysv_ipc` / `async_io` / `dispatch` / `platform` / `vfs_bridge` / `ro_file_map` / `integrity` / `lazy_exec` 全量 `*_post_fork()` 重置；`broker_clone_finish()` 改为 `svbox_sigsafe_lock_reset()`；`clone_notify.c` 提供统一 `clone_reset_child_locks()` 并在 `clone_notify_finish()` 与 `brk_handle_sigtrap()` 双入口调用。
+  - `integrity.c`：`wrapped_fault_sigaction()` 与 `integrity_ensure_fault_signal(11)` 同步覆盖 `lazy_exec_active()`（含 `g_fault_sig11_masked` 升级已包装句柄）。
+  - `lazy_exec.c`：使用私有 staging 页 `mmap(RW) → copy → patch → island_flush → RX → mremap(MREMAP_MAYMOVE|MREMAP_FIXED)` 彻底消除零读窗口；栈上 `sites_buf` 由 `1024` 缩至 `256` 防止 `SIGSEGV` 栈溢出；`drive_chunk_ready()` 引入 `sched_yield` + `50µs nanosleep` 防大小核饥饿；`lazy_exec_remove()` 增加 `g_lazy_in_fault` 静默等待防并发 UAF。
+- **Android 运行时与宿主桥接加固（`svbox-Android`）**：
+  - `hap/entry/src/main/cpp/android_runtime.cpp`：`BaseSvboxArgs()` 显式传入 `-e SVBOX_LAZY_EXEC=0`（Zygote 预加载一次并跨应用 COW 共享，节省手机内存并消除 ART `SIGSEGV` 缺页开销）。
+  - `ohos_bridge/{include/ohos_bridge/audio_bridge.h,src/audio_bridge.cpp}`：移除 `ServerLoop()` 阻塞 `PauseRenderer()`，空闲暂停阈值由 `2500ms` 调整为 `5000ms`；动态加载并注册 `OH_AudioRenderer_GetCurrentState`、`SetRendererInterruptCallback`、`SetRendererErrorCallback`；限制 `OH_AudioRenderer_Flush()` 仅在 `PAUSED/STOPPED` 状态调用；增加中断/异常自动重建与 `FAST → NORMAL` 回退。
+  - `ohos_bridge/src/camera_bridge.cpp`：`CameraBridge::Start()` 移除同步 `EnsureOhCameraLoaded()` / `EnumerateOhCameras()`，延迟至首次 `LIST/OPEN` 请求时在工作线程异步执行。
+  - `hap/entry/src/main/ets/common/InputBridgeHelper.ets`：新增 `canAutoReadHostClipboard()`（仅 PC 或已授 `READ_PASTEBOARD` 权限时前台自动读取），手机端保留 `PasteButton` 显式粘贴与容器→宿主写入。
+
+### 2. 回归测试与本机真机验证
+- **`svbox` 压力与全量回归全部 PASS**：
+  - 自定义高并发死锁压测：`stress_fork_sig`（8 线程 VFS+mmap+60 并发 `fork`+>1000 次 `SIGUSR1` VFS 重入，`SVBOX_LAZY_EXEC=1/0` 均 PASS）、`stress_lazy_sig`（5×8 线程 2MiB 匿名 RX + 984 次 `SIGUSR1` 并发，0 死锁、0 零读）。
+  - 既有回归套件：`test_lazy_brk.py`、`test_shared_vfs_cache.py`、`test_seccomp_emu.py`、`check_mem_fastpath.py`、`test_ns_domain.py`、`test_stub_island_fallback.py`、`test_paths.py`（29 binding + 28 VFS）、`test_vdev_threads.py`（448 attaches / 257 peak）、`test_async_io.py`、`test_union.py`、`test_owners.py`、`test_mounts.py` 全部 PASS。
+- **本机 HarmonyOS PC（`HAD-W32`）真机安装与开机冒烟 PASS**：
+  - 冷启动 ~17s 进入系统，`sys.boot_completed=1`、`SVBOX_LAZY_EXEC=0`、`SYSTEM_DOCUMENT_MANAGER=com.android.documentsui`、`ICameraProvider/internal/0` 在线（`OH_Camera` NDK 延迟于开机后 `+1.36s` 在工作线程异步加载）、`OHAudio renderer started: 48000 Hz 2 ch fast=1`，`faultlogger` 0 崩溃/0 卡死日志。
+
+### 3. `0.2.3` 发布包产物与审计
+- `scripts/build-unified-release-app.py` 审计与验签全部 PASS（0 HSP，`svbox` 纯净度 0 违规，`entry-default` / `entry-phone` / `.app` 全通）：
+  - `svbox-Android-phone-native-0.2.3-1000203-unsigned.hap`（`19,259,193 B`，SHA-256: `12030016670070e7b11084da90d28a6aacd65594588697bcf123978878777232`）
+  - `svbox-Android-pc-tablet-0.2.3-1000203-unsigned.hap`（`19,260,898 B`，SHA-256: `4e0b9ad13650229b0f39cad1467cfc542a9bdd63e5b09087e49f3f9d63079a57f`）
+  - `svbox-Android-pc-tablet-0.2.3-1000203-release-signed.app`（`19,277,782 B`，SHA-256: `c2530d325981a57c4e18a720bbe6ca9b199dc5f5b0dffcd86e741d63164c76ec`）
+
+---
+
 ## [0.2.2] (`1000202`) — 2026-12-26（修复 `0.2.1` 开机死锁 + 硬件摄像头/麦克风直通 + 低时延音频与播放器音画同步）
 
 ### 1. 紧急修复 `0.2.1` 开机无法进入系统（Phase 550 vs Phase 1000 循环死锁）与挂载上限
