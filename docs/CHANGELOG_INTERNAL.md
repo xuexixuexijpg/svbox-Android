@@ -4,6 +4,32 @@
 
 ---
 
+## [0.2.5] (`1000205`) — 2026-12-30（音频降帧回归修复 + 真实硬件传感器/GPS 透传 + 手机端悬浮球/剪贴板 ACL/温和后台保活升级）
+
+### 1. 0.2.4 游戏掉帧回归根因与修复（60 FPS → ≤40 FPS）
+- **根因**：`0.2.2–0.2.4` 将 `audio_primary_svbox.c` 播放缓冲砍半至 `10ms`（480 帧 / 100Hz），且 `audio_bridge.cpp` 启用了 `AUDIOSTREAM_LATENCY_MODE_FAST`（~5ms / 200Hz 实时音频回调）与 `UserInitiated` QoS，导致高频音频唤醒通过 `svbox` 与 60FPS 游戏渲染 / `gfxstream` 抢占大小核调度。
+- **修复**：
+  - `audio_hal/audio_primary_svbox.c`：播放缓冲恢复为 `20ms`（960 帧 / 50Hz），`SO_SNDBUF`/`SO_RCVBUF` 回调至 `32768`，`EST_PLAY_LATENCY_MS` `22→36ms`，漂移上限 `30/40→50/60ms`。
+  - `ohos_bridge/src/audio_bridge.cpp`：播放端 `EnsureRenderer()` 改用 `kAudioLatencyNormal` 并保持紧凑环形水位（`targetMs=24` / `highMs=52`、`SO_RCVBUF=32768`），`ServerLoop` 与 `HandlePlaybackClient` 线程 QoS 下调为 `Default`，在维持 ~45ms 低延迟前提下消除高频调度争用。
+
+### 2. 四项 P0 核心体验与硬件能力升级
+- **真实硬件传感器直通**：新增 `ohos_bridge/{include/ohos_bridge/sensor_proto.h,sensor_bridge.h,src/sensor_bridge.cpp}`（动态加载 `OH_Sensor` NDK，原子分包发送与加锁关闭 FD）与客体 `sensors_hal/svbox-sensors-service`（`/ipc/sensors.sock` 客户端，seqlock 采样缓存、100Hz 限流、`ON_CHANGE` 即时推送、短写恢复），接入 `AndroidRuntime` 生命周期与 `ACCELEROMETER` / `GYROSCOPE` 权限。
+- **真实 GPS / 网络定位透传**：新增 `hap/entry/src/main/ets/common/LocationBridgeHelper.ets`（多窗口引用计数 `acquire/release/releaseInstance/refreshIfActive`、过滤 `(0, 0)` 无效坐标）与 `wm_agent/SvboxWmAgent.java` `SET_LOCATION`（优先 Binder `ILocationManager` 注入 `gps` + `network`，回落 `cmd location`），接入 `EmulatorWindowAbility` / `AppWindowAbility` / `EmulatorWindowPage` 及 `APPROXIMATELY_LOCATION` / `LOCATION` 权限。
+- **手机端悬浮球、剪贴板 ACL 与温和后台回收**：
+  - `EmulatorWindowPage.ets`：悬浮球新增官方 `PasteButton`，拆分「返回设备页（保活）」与「停止设备（二次确认）」，安全避让底部手势导航区（`safeBottomVp`）。
+  - `EntryAbility.ets` / `UserDirHelper.ets` / `DeviceSettingsDialog.ets`：手机端冷启动未授权时主动申请 `READ_PASTEBOARD` ACL（不自动跳转设置），设备设置页新增剪贴板与定位权限状态及一键授权入口。
+  - `android_runtime.{h,cpp}`：新增 `TrimMemory(bool gentle)`，隐藏宽限期 `20s → 120s`，仅当真实 RSS 超过 `min(2800, max(1536, memLimit*3/4))` MB 时执行 `am kill-all`。
+
+### 3. `0.2.5` 发布包产物与实机验证
+- **本机 `HAD-W32` 装机冒烟 PASS**：`BOOT=1`，`dumpsys media.audio_flinger` 确认 `48000 Hz / HAL frame count: 960`（20ms / 50Hz），`/ipc/sensors.sock` 在线，`SET_LOCATION` Binder 注入返回 `{"ok":true,"method":"binder"}` 且 `gps`/`network` 同步更新，`faultlogger` 0 崩溃。
+- **FakeLocation 1.5.3 闪退专项排查记录**：通过 `enable_fault_log` 捕获多次 `fault.log`（`libminikin.so` `FontFamily+16 = 0xffffffffffffffb0`、`libhwui.so` `GrGLInterface+6160 = 0x0`、`0x412c5a9090`），并在 `pure_seccomp`（完全关闭内联补丁与 `lazy_exec`）下复现完全一致的 2/5 崩溃，确认非 `svbox` 补丁引擎问题，系旧版 `targetSdkVersion=28` 应用（`libaus.so` 壳 + 多第三方原生 SDK）在 Android 14 + Scudo 下并发启动堆破坏。
+- `scripts/build-unified-release-app.py` 全量审计与验签 PASS（0 HSP，`svbox` 纯净度 0 违规）：
+  - `svbox-Android-phone-native-0.2.5-1000205-unsigned.hap`（`19,294,714 B`，SHA-256: `8bfe0971369f5a3f2acd6db5cc96e48358a361dfa0a5995cf1125b5be1d627fb`）
+  - `svbox-Android-pc-tablet-0.2.5-1000205-unsigned.hap`（`19,296,367 B`，SHA-256: `3b3a0d9d2c08f0f6875b64b6171ab6d9316091de4e31597fa01953009f316f6e`）
+  - `svbox-Android-pc-tablet-0.2.5-1000205-release-signed.app`（`19,313,247 B`，SHA-256: `05955f38431e1c9ca0eabec0eec1a74d3f98158e35f1626883a79c40a1fa41fb`）
+
+---
+
 ## [0.2.4] (`1000204`) — 2026-12-27（彻底修复 `0.2.1–0.2.3` 返回设备界面/退后台 `>= 1.5s` 后重进画面永久冻死）
 
 ### 1. 根因实锤定位（基于用户日志 `svbox-diag-inst_0-1798297991473.txt`）
