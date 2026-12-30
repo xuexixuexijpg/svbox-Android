@@ -4,6 +4,24 @@
 
 ---
 
+## [0.2.6] (`1000206`) — 2026-12-30（修复微信等应用因 Bionic APEX 软链物化导致 `dlopen("/system/lib64/libc.so")` 返回 NULL 无限 `SIGABRT`）
+
+### 1. 根因实锤定位
+- **现象**：微信（`com.tencent.mm` `8.0.81`）在启动 `LoadNormsgJNIService` 加载 `libwechatnormsg.so` 时每 ~0.7 秒发生一次 `SIGABRT`（`Signal 6 / SI_QUEUE`，`__NR_rt_tgsigqueueinfo`）并被 Android `ActivityManager` 循环重启。
+- **定位**：在目标容器内通过 `LD_PRELOAD` + 最小 JNI Harness 实测拦截 `JNI_OnLoad`，捕获到精确崩溃调用链 `JNI_OnLoad (+0x403dc)` → `+0x280d4` → `+0xaf372c (bl abort@plt)`，其前置调用为 `dlopen("/system/lib64/libc.so", RTLD_NOW) -> 0x0`。
+- **根因**：鸿蒙沙箱 SELinux 拒绝 `symlink(2)` / `link(2)`，固件解压阶段将 Android 14 `/system/lib64/{libc,libdl,libm,libdl_android}.so` 物化为独立普通文件副本（inode 与 `/apex/com.android.runtime/lib64/bionic/*.so` 不同）。当应用按绝对路径 `dlopen("/system/lib64/libc.so", RTLD_NOW)` 时，Android 14 `linker64` 发现该文件规范路径与 `(dev, ino)` 均不同于已加载的 APEX Bionic，拒绝加载并返回 `NULL`，触发微信保护库主动 `abort()`。
+
+### 2. 修复方案与实机验证
+- `hap/entry/src/main/cpp/android_runtime.cpp`：新增 `RestoreBionicVirtualSymlinks()`，在每次容器启动完成 `ForgetOwnerDbTree` 清理之后、`linkerconfig` 与系统服务启动之前调用；当检测到 `rootfs_` 中的 Bionic 库非真实软链时，在可写上层 `rootUpper_` 下写入指向 `/apex/com.android.runtime/lib{64,}/bionic/<name>` 的虚拟软链文件（绕过 `svbox` 对只读 `--lower` 层的 `vfs_ro_readlink` `-EINVAL` 负缓存），并在 `owner.db` 中通过 seqlock 标记 `kOwnerUsed | kOwnerSymlink`，同时清理新建 `rootUpper_/system*` 目录可能复用的宿主机过期 inode 归属记录。
+- **本机 `HAD-W32`（`inst_1796530423378_2`）全链路冷启动验证 PASS**：
+  - `ls -la /system/lib64/{libc,libdl,libm,libdl_android}.so` 自动呈 `lrwxrwxrwx -> /apex/com.android.runtime/lib64/bionic/*`，`readlink -f /system/lib64/libc.so` 与 `stat -L` inode（`316469`）完全一致；
+  - 微信冷启动 `com.tencent.mm/.ui.LauncherUI` 耗时 `1026 ms`，正常进入 `WelcomeActivity`（`mResumed=true`），主进程/`:push`/`:sandbox` 全部存活，10 秒观察期 **0 新增 NativeCrash**，`faultlogger` 0 崩溃。
+- **`0.2.6` 未签名发布包产物**：
+  - `svbox-Android-phone-native-0.2.6-1000206-unsigned.hap`（`19,302,478 B`，SHA-256: `6bfc2667f8096663f9f3e1b4a4e257e9a0521189c47f7c16f2665b40c1a3c81b`）
+  - `svbox-Android-pc-tablet-0.2.6-1000206-unsigned.hap`（`19,304,131 B`，SHA-256: `6964560069f71a31a7cc84d3e7965c157780f8694c0c82aad1ad415b00188d9a`）
+
+---
+
 ## [0.2.5] (`1000205`) — 2026-12-30（音频降帧回归修复 + 真实硬件传感器/GPS 透传 + 手机端悬浮球/剪贴板 ACL/温和后台保活升级）
 
 ### 1. 0.2.4 游戏掉帧回归根因与修复（60 FPS → ≤40 FPS）
